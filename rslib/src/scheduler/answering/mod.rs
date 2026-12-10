@@ -375,8 +375,10 @@ impl Collection {
             }
         }
 
-        // Handle queue updates based on from_queue flag
-        if answer.from_queue && self.state.rwkv_built_queue {
+        // Handle queue updates based on from_queue flag.
+        // With DailyList enabled, answering only removes the answered card,
+        // so upstream's O(1) in-place queue update is exact.
+        if answer.from_queue && self.state.rwkv_built_queue && !self.rwkv_daily_list() {
             self.drop_rwkv_queues_after_answering_card(&card);
         } else if answer.from_queue {
             self.update_queues_after_answering_card(

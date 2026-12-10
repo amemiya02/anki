@@ -296,13 +296,19 @@ impl Collection {
 
         // Hayaki: record the RWKV epoch these queues are built under, then pick
         // home-deck reviews by the RWKV rule when it is on and ready.
+        // Filtered root decks keep upstream's rule, so skip RWKV entirely.
         if let Some(epoch) = self.rwkv_epoch() {
             self.state.rwkv_queue_epoch = epoch;
         }
-        queues.rwkv_reviews = self
-            .rwkv_due_review_cards(true)?
-            .map(|cards| cards.into_iter().map(|c| c.card).collect());
-        self.state.rwkv_built_queue = queues.rwkv_reviews.is_some();
+        if queues.context.root_deck.is_filtered() {
+            queues.rwkv_reviews = None;
+            self.state.rwkv_built_queue = false;
+        } else {
+            queues.rwkv_reviews = self
+                .rwkv_due_review_cards(true)?
+                .map(|cards| cards.into_iter().map(|c| c.card).collect());
+            self.state.rwkv_built_queue = queues.rwkv_reviews.is_some();
+        }
 
         queues.gather_cards(self)?;
 

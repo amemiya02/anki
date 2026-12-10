@@ -75,7 +75,9 @@ impl QueueBuilder {
                 return Ok(());
             }
         }
-        if self.limits.root_limit_reached(LimitKind::Review) {
+        if self.limits.root_limit_reached(LimitKind::Review)
+            || !self.context.deck_map.values().any(Deck::is_filtered)
+        {
             return Ok(());
         }
         col.storage.for_each_due_card_in_active_decks(

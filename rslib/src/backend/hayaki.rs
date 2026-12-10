@@ -15,6 +15,7 @@ use anki_proto::zz_hayaki::SetRwkvModelRequest;
 
 use super::Backend;
 use crate::prelude::*;
+use crate::scheduler::rwkv::loaded_model;
 use crate::scheduler::rwkv::set_loaded_model;
 use crate::scheduler::rwkv::LoadedModel;
 use crate::scheduler::rwkv::ModelSize;
@@ -92,9 +93,15 @@ impl Backend {
             invalid_input!("RWKV weights download: size or SHA-256 does not match");
         }
         std::fs::create_dir_all(dir)?;
-        let tmp = path.with_extension("part");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &path)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let tmp = path.with_extension(format!("part.{}.{nanos}", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(bytes.to_vec())
     }
 }
@@ -107,8 +114,13 @@ impl BackendHayakiService for Backend {
     fn prepare_rwkv(&self, input: PrepareRwkvRequest) -> Result<RwkvStatusResponse> {
         // The download runs without holding the collection.
         let size = self.with_col(|col| Ok(col.rwkv_size()))?;
-        let bytes = self.rwkv_weights(Path::new(&input.weights_dir), size)?;
-        let model = LoadedModel::from_bytes(size, &bytes).or_invalid("RWKV weights")?;
+        let model = match loaded_model(size) {
+            Some(existing) => existing,
+            None => {
+                let bytes = self.rwkv_weights(Path::new(&input.weights_dir), size)?;
+                LoadedModel::from_bytes(size, &bytes).or_invalid("RWKV weights")?
+            }
+        };
         self.with_col(|col| {
             // The choice may have changed during the download.
             if col.rwkv_size() == size {

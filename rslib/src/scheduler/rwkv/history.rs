@@ -113,11 +113,12 @@ impl RevlogRow {
         self.kind == 4 && self.ease == 0 && self.factor == 0
     }
 
-    /// Answers the model replays: rated, a known kind, and not a filtered
-    /// review that left scheduling unchanged.
+    /// Answers the model replays: rated, a known kind (0..=4; kind 5 is
+    /// manual/reschedule and would map to invalid card_type 6), and not a
+    /// filtered review that left scheduling unchanged.
     pub fn is_replayable(&self) -> bool {
         (1..=4).contains(&self.ease)
-            && (0..=5).contains(&self.kind)
+            && (0..=4).contains(&self.kind)
             && !(self.kind == 3 && self.factor == 0)
     }
 }
@@ -240,11 +241,11 @@ pub(crate) fn answered_input(
         preset_id: Some(row.preset_id),
         is_query: false,
         ease: Some(row.ease as u8),
-        duration_millis: Some(row.duration_millis),
+        duration_millis: Some(row.duration_millis.max(0)),
         card_type: Some(if row.is_learning_start {
             0
         } else {
-            row.review_kind + 1
+            (row.review_kind + 1).clamp(1, 5)
         }),
         day_offset: Some(day),
         current_elapsed_days: Some(elapsed_days),
@@ -264,7 +265,15 @@ pub(crate) fn answered_input(
 
 /// A query for a review card that was last answered at `last`: what is the
 /// chance of recall at `at_ms`, counted on scheduling day `day`.
-pub(crate) fn query_input(card_id: i64, last: &CardHistory, day: i64, at_ms: i64) -> ReviewInput {
+/// `min_day` guards against system clock / timezone step-back returning NaN.
+pub(crate) fn query_input(
+    card_id: i64,
+    last: &CardHistory,
+    day: i64,
+    at_ms: i64,
+    min_day: Option<i64>,
+) -> ReviewInput {
+    let effective_day = day.max(min_day.unwrap_or(day));
     ReviewInput {
         card_id,
         note_id: Some(last.note_id),
@@ -274,8 +283,8 @@ pub(crate) fn query_input(card_id: i64, last: &CardHistory, day: i64, at_ms: i64
         ease: None,
         duration_millis: None,
         card_type: Some(2),
-        day_offset: Some(day),
-        current_elapsed_days: Some((day - last.last_day).max(0)),
+        day_offset: Some(effective_day),
+        current_elapsed_days: Some((effective_day - last.last_day).max(0)),
         current_elapsed_seconds: Some(((at_ms - last.last_review_id) / 1000).max(0)),
     }
 }

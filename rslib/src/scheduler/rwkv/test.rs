@@ -811,3 +811,368 @@ fn a_snapshot_of_another_model_is_not_restored() {
         sha
     );
 }
+
+/// CX-1 & CX-2: revlog rows with `type = 5` (manual/reschedule) or negative
+/// duration must never fail replay or brick the collection.
+#[test]
+fn property_malformed_revlog_rows_never_brick_replay() {
+    let Some(small) = weights_of(ModelSize::Small) else {
+        println!("HAYAKI_RWKV_WEIGHTS_DIR not set; skipping");
+        return;
+    };
+    let mut col = collection_with_history();
+    let cards: Vec<_> = col.storage.get_all_cards().into_iter().take(6).collect();
+    let now_ms = TimestampSecs::now().0 * 1000;
+    let adversarial = [
+        (3, -100, 1), // negative duration (CX-2)
+        (3, i64::MIN / 2, 1),
+        (3, 4000, 5),  // type=5 manual/reschedule (CX-1)
+        (3, 4000, 99), // unknown future revlog type
+        (0, 4000, 1),  // unrated ease=0
+        (9, -5, -2),   // out-of-range ease/time/type
+    ];
+    for (idx, &(ease, time, kind)) in adversarial.iter().enumerate() {
+        col.storage
+            .db
+            .execute(
+                "insert into revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) values (?, ?, 0, ?, 5, 3, 2500, ?, ?)",
+                [now_ms + idx as i64 + 1, cards[idx].id.0, ease, time, kind],
+            )
+            .unwrap();
+    }
+    set_switch(&mut col, true);
+    col.rwkv_prepare(small).unwrap();
+    wait_ready(&col);
+    assert!(col.rwkv_due_review_cards(false).unwrap().is_some());
+}
+
+/// CX-3: Reassigning a deck to a different preset changes RWKV preset features
+/// and must trigger a full replay on the very next catch-up.
+#[test]
+fn deck_preset_change_triggers_full_replay() {
+    let Some(small) = weights_of(ModelSize::Small) else {
+        println!("HAYAKI_RWKV_WEIGHTS_DIR not set; skipping");
+        return;
+    };
+    let mut col = collection_with_history();
+    set_switch(&mut col, true);
+    col.rwkv_prepare(small).unwrap();
+    wait_ready(&col);
+    assert!(col.rwkv_due_review_cards(false).unwrap().is_some());
+
+    let mut conf = DeckConfig::default();
+    conf.name = "Preset2".into();
+    col.add_or_update_deck_config(&mut conf).unwrap();
+    let mut deck = col.storage.get_deck(DeckId(1)).unwrap().unwrap();
+    deck.normal_mut().unwrap().config_id = conf.id.0;
+    col.add_or_update_deck(&mut deck).unwrap();
+
+    let gen_before = lock_or_recover(&col.state.rwkv).replay_generation;
+    assert!(col.rwkv_due_review_cards(false).unwrap().is_none());
+    let gen_after = lock_or_recover(&col.state.rwkv).replay_generation;
+    assert_ne!(gen_before, gen_after);
+    wait_ready(&col);
+    assert!(col.rwkv_due_review_cards(false).unwrap().is_some());
+}
+
+/// CX-4: Moving a card between decks within the same second (identical
+/// `cards.mod`) must still be detected via `cards_checksum`.
+#[test]
+fn same_second_card_move_triggers_full_replay() {
+    let Some(small) = weights_of(ModelSize::Small) else {
+        println!("HAYAKI_RWKV_WEIGHTS_DIR not set; skipping");
+        return;
+    };
+    let mut col = collection_with_history();
+    set_switch(&mut col, true);
+    col.rwkv_prepare(small).unwrap();
+    wait_ready(&col);
+    assert!(col.rwkv_due_review_cards(false).unwrap().is_some());
+
+    let other = col.get_or_create_normal_deck("Other").unwrap();
+    let card = col.storage.get_all_cards().into_iter().next().unwrap();
+    let max_mod = lock_or_recover(&col.state.rwkv)
+        .replayed
+        .signature
+        .cards_max_mod;
+    col.storage
+        .db
+        .execute(
+            "update cards set did = ?, mod = ? where id = ?",
+            [other.id.0, max_mod, card.id.0],
+        )
+        .unwrap();
+
+    let gen_before = lock_or_recover(&col.state.rwkv).replay_generation;
+    assert!(col.rwkv_due_review_cards(false).unwrap().is_none());
+    let gen_after = lock_or_recover(&col.state.rwkv).replay_generation;
+    assert_ne!(gen_before, gen_after);
+    wait_ready(&col);
+}
+
+/// CX-5: When the runtime has seen a future `day_offset` (clock step-back or
+/// timezone travel), `query_input` clamps `day >= min_day` so cards still get
+/// valid finite recall predictions instead of NaN / 0 due.
+#[test]
+fn clock_step_back_preserves_finite_queries() {
+    let Some(small) = weights_of(ModelSize::Small) else {
+        println!("HAYAKI_RWKV_WEIGHTS_DIR not set; skipping");
+        return;
+    };
+    let mut col = collection_with_history();
+    set_switch(&mut col, true);
+    col.rwkv_prepare(small).unwrap();
+    wait_ready(&col);
+    // Simulate a future-day review in the runtime (clock moved back 5 days).
+    let future_day = col.timing_today().unwrap().days_elapsed as i64 + 5;
+    let first = col.storage.get_all_cards().into_iter().next().unwrap();
+    let future_input = ReviewInput {
+        card_id: first.id.0,
+        note_id: Some(first.note_id.0),
+        deck_id: Some(first.deck_id.0),
+        preset_id: Some(1),
+        is_query: false,
+        ease: Some(3),
+        duration_millis: Some(3000),
+        card_type: Some(2),
+        day_offset: Some(future_day),
+        current_elapsed_days: Some(10),
+        current_elapsed_seconds: Some(864_000),
+    };
+    let future_id = (TimestampSecs::now().0 + 5 * 86_400) * 1000;
+    {
+        let mut eng = lock_or_recover(&col.state.rwkv);
+        eng.runtime
+            .as_mut()
+            .unwrap()
+            .append(&[future_input], &[future_id as u64], &[future_id])
+            .unwrap();
+    }
+    let due = col.rwkv_due_review_cards(false).unwrap().unwrap();
+    assert!(
+        !due.is_empty(),
+        "clock step-back must not drop all due cards"
+    );
+    assert!(due.iter().all(|c| c.retrievability.is_finite()));
+}
+
+/// CX-7: Corrupt snapshots with overflowing or huge metadata lengths must
+/// return `None` cleanly without panicking or attempting giant allocations.
+#[test]
+fn property_corrupt_snapshots_never_panic() {
+    let Some(small) = weights_of(ModelSize::Small) else {
+        println!("HAYAKI_RWKV_WEIGHTS_DIR not set; skipping");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let bad_lens = [
+        u64::MAX,
+        u64::MAX - 7,
+        MAX_SNAPSHOT_META_BYTES + 1,
+        1024 * 1024,
+        0,
+        17,
+    ];
+    for (i, len) in bad_lens.into_iter().enumerate() {
+        let p = dir.path().join(format!("bad_{i}.rwkv"));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(small.size.weights().sha256.as_bytes());
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(b"{not valid json");
+        std::fs::write(&p, &bytes).unwrap();
+        assert!(Engine::read_snapshot(&p, &small).is_none());
+    }
+}
+
+/// CX-8: Changing desired retention invalidates `DailyList` immediately.
+#[test]
+fn daily_list_invalidates_when_desired_retention_changes() {
+    let Some(small) = weights_of(ModelSize::Small) else {
+        println!("HAYAKI_RWKV_WEIGHTS_DIR not set; skipping");
+        return;
+    };
+    let mut col = collection_with_history();
+    set_switch(&mut col, true);
+    set_daily_list(&mut col, true);
+    col.rwkv_prepare(small).unwrap();
+    wait_ready(&col);
+    let at_90 = due_ids(&mut col).len();
+    assert!(at_90 > 0);
+    col.update_default_deck_config(|c| c.desired_retention = 0.70);
+    let at_70 = due_ids(&mut col).len();
+    assert!(
+        at_70 < at_90,
+        "DailyList must recompute when desired_retention drops ({at_90} -> {at_70})"
+    );
+}
+
+/// All 3 models (`Tiny`, `Small`, `Big`) support incremental `append` +
+/// `unappend` without triggering a full replay, and undo restores exact scores.
+#[test]
+fn all_models_append_and_undo_without_full_replay() {
+    for size in ModelSize::ALL {
+        let Some(model) = weights_of(size) else {
+            println!("HAYAKI_RWKV_WEIGHTS_DIR not set; skipping");
+            return;
+        };
+        let mut col = collection_with_history();
+        set_switch(&mut col, true);
+        set_size(&mut col, size);
+        col.rwkv_prepare(model).unwrap();
+        wait_ready(&col);
+        let before = scores(&mut col);
+        let gen_before = lock_or_recover(&col.state.rwkv).replay_generation;
+
+        let _ = col.answer_good();
+        let after_answer = scores(&mut col);
+        assert_eq!(
+            lock_or_recover(&col.state.rwkv).replay_generation,
+            gen_before,
+            "{size:?} answer must use incremental append, never full replay"
+        );
+        assert_ne!(before, after_answer, "{size:?}");
+
+        col.undo().unwrap();
+        assert_eq!(
+            lock_or_recover(&col.state.rwkv).replay_generation,
+            gen_before,
+            "{size:?} undo must use incremental unappend, never full replay"
+        );
+        assert_eq!(scores(&mut col), before, "{size:?}");
+        // Also clear score cache and verify runtime.unappend itself rewound bit-identically.
+        lock_or_recover(&col.state.rwkv).clear_scores();
+        assert_eq!(
+            scores(&mut col),
+            before,
+            "{size:?} after full uncached re-query"
+        );
+    }
+}
+
+/// Property test: randomized sequences of card moves, preset updates, answers,
+/// undos, and deck-tree reads keep `counts_cache` exact vs uncached selection.
+#[test]
+fn property_counts_cache_matches_exact_selection() {
+    let Some(tiny) = weights_of(ModelSize::Tiny) else {
+        println!("HAYAKI_RWKV_WEIGHTS_DIR not set; skipping");
+        return;
+    };
+    let mut col = collection_with_history();
+    set_switch(&mut col, true);
+    set_size(&mut col, ModelSize::Tiny);
+    col.rwkv_prepare(tiny).unwrap();
+    wait_ready(&col);
+
+    for step in 0..8 {
+        let cached = col.rwkv_review_counts_by_deck().unwrap().unwrap();
+        let cached_again = col.rwkv_review_counts_by_deck().unwrap().unwrap();
+        assert_eq!(cached, cached_again);
+        let exact_cards = col.rwkv_due_review_cards(false).unwrap().unwrap();
+        let mut exact = HashMap::new();
+        for c in exact_cards {
+            *exact.entry(c.card.current_deck_id).or_insert(0u32) += 1;
+        }
+        assert_eq!(cached, exact, "step {step} cache mismatch");
+        if step % 3 == 2 {
+            col.undo().unwrap();
+        } else {
+            let _ = col.answer_good();
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn collection_perf_benchmark() {
+    fn large_collection(num_cards: i64, reviews_per_card: i64) -> Collection {
+        let mut col = Collection::new();
+        let nt = col.get_notetype_by_name("Basic").unwrap().unwrap();
+        let deck = col.get_or_create_normal_deck("Default").unwrap();
+        let now = TimestampSecs::now().0;
+        let today = col.timing_today().unwrap().days_elapsed as i32;
+        let mut cards = Vec::with_capacity(num_cards as usize);
+        for i in 0..num_cards {
+            let mut note = nt.new_note();
+            note.set_field(0, format!("front {i}")).unwrap();
+            col.add_note(&mut note, deck.id).unwrap();
+            let mut card = col
+                .storage
+                .get_card_by_ordinal(note.id, 0)
+                .unwrap()
+                .unwrap();
+            for n in 0..reviews_per_card {
+                let days_ago = (reviews_per_card - n) * 10 + (i % 7);
+                let id = (now - days_ago * 86_400 - 3_600) * 1000 + i * 16 + n;
+                let (kind, ease) = if n == 0 {
+                    (0, 3)
+                } else {
+                    (1, if (i + n) % 6 == 0 { 1 } else { 3 })
+                };
+                col.storage
+                    .db
+                    .execute(
+                        "insert into revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) values (?, ?, 0, ?, 5, 3, 2500, 4000, ?)",
+                        [id, card.id.0, ease, kind],
+                    )
+                    .unwrap();
+            }
+            card.ctype = CardType::Review;
+            card.queue = CardQueue::Review;
+            card.interval = 10;
+            card.due = today + (i as i32 % 9) - 4;
+            cards.push(card);
+        }
+        col.update_cards_maybe_undoable(cards, false).unwrap();
+        col
+    }
+
+    for size in [ModelSize::Tiny, ModelSize::Small, ModelSize::Big] {
+        let Some(model) = weights_of(size) else {
+            println!("HAYAKI_RWKV_WEIGHTS_DIR not set");
+            return;
+        };
+        let n_cards = if size == ModelSize::Big { 400 } else { 1000 };
+        let mut col = large_collection(n_cards, 5);
+        set_switch(&mut col, true);
+        set_size(&mut col, size);
+        let t0 = Instant::now();
+        col.rwkv_prepare(model).unwrap();
+        wait_ready(&col);
+        let prepare_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t0 = Instant::now();
+        let _ = col.deck_tree(Some(TimestampSecs::now())).unwrap();
+        let cold_tree_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            let _ = col.deck_tree(Some(TimestampSecs::now())).unwrap();
+        }
+        let warm_tree_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+        let mut answer_times = Vec::new();
+        let mut replays_triggered = 0u32;
+        for _ in 0..25 {
+            let gen_before = lock_or_recover(&col.state.rwkv).replay_generation;
+            let t0 = Instant::now();
+            if col.get_next_card().unwrap().is_none() {
+                break;
+            }
+            col.answer_good();
+            let _ = col.get_next_card().unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            let gen_after = lock_or_recover(&col.state.rwkv).replay_generation;
+            if gen_after != gen_before {
+                replays_triggered += 1;
+                wait_ready(&col);
+            }
+            answer_times.push(dt);
+        }
+        let avg_ans = answer_times.iter().sum::<f64>() / answer_times.len().max(1) as f64;
+        let max_ans = answer_times.iter().copied().fold(0.0f64, f64::max);
+        println!(
+            "[COL AFTER {size:?} {n_cards}c] prepare={prepare_ms:.2}ms | cold_tree={cold_tree_ms:.2}ms | warm_tree={warm_tree_ms:.3}ms | ans_avg={avg_ans:.2}ms | ans_max={max_ans:.2}ms | replays_on_ans={replays_triggered}"
+        );
+    }
+}

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 /// never shares heap pages with short-lived scratch.
 const BLOCK_BYTES: usize = 1 << 20;
 
-pub(super) struct SlotStore {
+pub(crate) struct SlotStore {
     slot_len: usize,
     slots_per_block: usize,
     blocks: Vec<Box<[u8]>>,

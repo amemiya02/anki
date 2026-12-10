@@ -19,10 +19,15 @@ mod size;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
+use std::io::BufReader;
+use std::io::BufWriter;
+use std::io::Read;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::time::Instant;
 
 use fushi_rwkv::ReviewInput;
@@ -55,16 +60,34 @@ pub const DAILY_LIST_CONFIG_KEY: &str = "hayakiRwkvDailyList";
 const MIN_ELAPSED_SECS: i64 = 30;
 /// ...and after this many other answers (kuma3 defaults).
 const MIN_INTERVENING_REVIEWS: u64 = 5;
-/// Cached end-of-day scores are recomputed after this many answers, because
+/// Frontier end-of-day scores are refreshed after this many answers, because
 /// every answer moves the deck, preset and collection streams.
 const REQUERY_EVERY_ANSWERS: u32 = 20;
+/// Non-frontier high-recall scores are refreshed after this many answers.
+const FULL_REQUERY_AGE: u64 = 200;
 const REPLAY_CHUNK: usize = 8_192;
-const SNAPSHOT_MAGIC: &[u8; 8] = b"HYKRWKV2";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"HYKRWKV3";
+/// Upper bound on JSON metadata length inside a snapshot file (guards OOM).
+const MAX_SNAPSHOT_META_BYTES: u64 = 256 * 1024 * 1024;
 /// Undo history kept for catch-up, like the runtime's own journal (about
 /// 600 entries).
 const JOURNAL_CAP: usize = 512;
 /// A failed engine prepares again after this long.
 const RETRY_FAILED_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum Status {
@@ -87,9 +110,9 @@ struct Replayed {
     cards: HashMap<i64, CardHistory>,
     mappings: Mappings,
     signature: Signature,
-    /// The time of day the scheduling day starts, in seconds. Day indexes
-    /// depend on it, so a change replays in full.
-    rollover_secs: i64,
+    /// Configured rollover hour (0..24). Comparing the configured hour instead
+    /// of UTC modular seconds avoids twice-yearly DST full replays.
+    rollover_hour: u8,
     /// Revlog rows seen since the last full replay or restore, oldest first,
     /// so undoing them can be followed. Capped like the runtime's own journal.
     #[serde(skip)]
@@ -104,10 +127,11 @@ struct JournalEntry {
     appended: Option<Appended>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Appended {
     card_id: i64,
     previous: Option<CardHistory>,
+    previous_scores: Vec<(i64, Score)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -116,6 +140,7 @@ struct Score {
     last_review_id: i64,
     note_id: i64,
     r: f32,
+    gen: u64,
 }
 
 /// The reviews the RWKV rule chose at the first study of a day, lowest
@@ -125,6 +150,7 @@ struct Score {
 struct DailyList {
     day: i64,
     size: ModelSize,
+    retentions_hash: u64,
     cards: Vec<DailyCard>,
 }
 
@@ -136,8 +162,8 @@ struct DailyCard {
 }
 
 impl DailyList {
-    fn is_for(&self, day: i64, size: ModelSize) -> bool {
-        self.day == day && self.size == size
+    fn is_for(&self, day: i64, size: ModelSize, retentions_hash: u64) -> bool {
+        self.day == day && self.size == size && self.retentions_hash == retentions_hash
     }
 
     fn read(path: &Path) -> Option<Self> {
@@ -151,6 +177,24 @@ impl DailyList {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CountsCacheKey {
+    epoch: u64,
+    signature: Signature,
+    today: i64,
+    daily_list: bool,
+    retentions_hash: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CountsCache {
+    key: CountsCacheKey,
+    /// Earliest timestamp (seconds) at which a same-day answered card may
+    /// become eligible for re-query. None means no same-day card can unlock.
+    valid_before_secs: Option<i64>,
+    counts: HashMap<DeckId, u32>,
+}
+
 #[derive(Default)]
 pub struct Engine {
     status: Status,
@@ -159,6 +203,9 @@ pub struct Engine {
     runtime: Option<RwkvRuntime>,
     replayed: Replayed,
     scores: HashMap<i64, Score>,
+    /// Secondary index for O(1) note score eviction instead of O(N) scan.
+    note_to_cards: HashMap<i64, Vec<i64>>,
+    counts_cache: Option<CountsCache>,
     answers_since_requery: u32,
     /// The day's reviews, fixed at the first study of the day while
     /// [DAILY_LIST_CONFIG_KEY] is on.
@@ -190,13 +237,11 @@ pub type SharedEngine = Arc<Mutex<Engine>>;
 static LOADED_MODEL: Mutex<Option<LoadedModel>> = Mutex::new(None);
 
 pub fn set_loaded_model(model: LoadedModel) {
-    *LOADED_MODEL.lock().unwrap() = Some(model);
+    *lock_or_recover(&LOADED_MODEL) = Some(model);
 }
 
-fn loaded_model(size: ModelSize) -> Option<LoadedModel> {
-    LOADED_MODEL
-        .lock()
-        .unwrap()
+pub fn loaded_model(size: ModelSize) -> Option<LoadedModel> {
+    lock_or_recover(&LOADED_MODEL)
         .clone()
         .filter(|loaded| loaded.size == size)
 }
@@ -212,6 +257,7 @@ struct ReplayInput {
     revlog: Vec<RevlogRow>,
     mappings: Mappings,
     timing: SchedTimingToday,
+    rollover_hour: u8,
     signature: Signature,
 }
 
@@ -222,6 +268,11 @@ struct Signature {
     revlog_max_id: i64,
     cards_max_mod: i64,
     cards_count: u64,
+    /// Overflow-safe modular checksum of `(id, nid, home_deck)` across cards,
+    /// catching same-second moves and undo moves whose `mod` didn't increase.
+    cards_checksum: i64,
+    /// Hash of normal deck `(deck_id, config_id)` pairs, catching preset edits.
+    decks_hash: u64,
     /// Local deletions write graves until the next sync.
     graves_count: u64,
     /// A sync can bring cards with modification times older than local ones,
@@ -237,21 +288,63 @@ impl Signature {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let (cards_count, cards_max_mod) = db.query_row(
-            "select count(), coalesce(max(mod), 0) from cards",
+        // Modulo 65537 keeps each per-row term <= 1.72e10 so SQLite SUM stays an
+        // exact 64-bit INTEGER (never overflowing to REAL) up to >500M cards.
+        let (cards_count, cards_max_mod, cards_checksum) = db.query_row(
+            "select count(), coalesce(max(mod), 0), \
+             coalesce(sum((id % 65537) * ((nid % 65537) + ((case when odid != 0 then odid else did end) % 65537) * 3)), 0) \
+             from cards",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         let graves_count = db.query_row("select count() from graves", [], |row| row.get(0))?;
+        let mut deck_pairs: Vec<(i64, i64)> = col
+            .storage
+            .get_all_decks()?
+            .into_iter()
+            .filter_map(|d| Some((d.id.0, d.config_id()?.0)))
+            .collect();
+        deck_pairs.sort_unstable();
+        let mut decks_hash = FNV_OFFSET_BASIS;
+        for (did, cid) in deck_pairs {
+            decks_hash = fnv1a_update(decks_hash, &did.to_le_bytes());
+            decks_hash = fnv1a_update(decks_hash, &cid.to_le_bytes());
+        }
         Ok(Self {
             revlog_count,
             revlog_max_id,
             cards_max_mod,
             cards_count,
+            cards_checksum,
+            decks_hash,
             graves_count,
             last_sync: col.storage.get_collection_timestamps()?.last_sync.0,
         })
     }
+}
+
+fn retentions_hash_and_max(
+    decks: &HashMap<DeckId, Deck>,
+    configs: &HashMap<DeckConfigId, DeckConfig>,
+) -> (u64, f32) {
+    let mut pairs: Vec<(i64, u32)> = Vec::with_capacity(decks.len());
+    let mut max_target = 0.9f32;
+    for (&deck_id, deck) in decks {
+        if let Some(config) = deck.config_id().and_then(|cid| configs.get(&cid)) {
+            let r = deck.effective_desired_retention(config);
+            if r.is_finite() && r > max_target {
+                max_target = r;
+            }
+            pairs.push((deck_id.0, r.to_bits()));
+        }
+    }
+    pairs.sort_unstable();
+    let mut h = FNV_OFFSET_BASIS;
+    for (did, bits) in pairs {
+        h = fnv1a_update(h, &did.to_le_bytes());
+        h = fnv1a_update(h, &bits.to_le_bytes());
+    }
+    (h, max_target)
 }
 
 impl Engine {
@@ -267,6 +360,21 @@ impl Engine {
         self.model.as_ref().map(|loaded| loaded.size)
     }
 
+    fn clear_scores(&mut self) {
+        self.scores.clear();
+        self.note_to_cards.clear();
+        self.counts_cache = None;
+    }
+
+    fn insert_score(&mut self, card_id: i64, score: Score) {
+        if self.scores.insert(card_id, score).is_none() {
+            self.note_to_cards
+                .entry(score.note_id)
+                .or_default()
+                .push(card_id);
+        }
+    }
+
     /// Drops a model of another size than the collection chose, so study
     /// uses upstream's rule until the chosen one is prepared.
     fn forget_other_size(&mut self, chosen: ModelSize) {
@@ -275,7 +383,7 @@ impl Engine {
             self.model = None;
             self.runtime = None;
             self.replayed = Replayed::default();
-            self.scores.clear();
+            self.clear_scores();
             self.status = Status::NotPrepared;
             self.failed_at = None;
             self.epoch += 1;
@@ -286,6 +394,7 @@ impl Engine {
         self.status = Status::Failed(message);
         self.failed_at = Some(Instant::now());
         self.runtime = None;
+        self.counts_cache = None;
         self.epoch += 1;
     }
 
@@ -313,14 +422,16 @@ impl Engine {
         }
         self.replayed.rows += 1;
         self.replayed.cards.insert(row.card_id, history);
+        let previous_scores = self.forget_note_scores(row.note_id);
         self.push_journal(JournalEntry {
             review_id: row.review_id,
             appended: Some(Appended {
                 card_id: row.card_id,
                 previous,
+                previous_scores,
             }),
         });
-        self.forget_note_scores(row.note_id);
+        self.counts_cache = None;
         self.answers_since_requery += 1;
         true
     }
@@ -352,47 +463,116 @@ impl Engine {
                 None => self.replayed.cards.remove(&appended.card_id),
             };
             self.forget_note_scores(note_id);
+            for (cid, score) in appended.previous_scores {
+                self.insert_score(cid, score);
+            }
+            self.answers_since_requery = self.answers_since_requery.saturating_sub(1);
         }
+        self.counts_cache = None;
         self.replayed.journal.pop();
         true
     }
 
-    fn forget_note_scores(&mut self, note_id: i64) {
-        self.scores.retain(|_, score| score.note_id != note_id);
+    fn forget_note_scores(&mut self, note_id: i64) -> Vec<(i64, Score)> {
+        let mut removed = Vec::new();
+        if let Some(cards) = self.note_to_cards.remove(&note_id) {
+            for cid in cards {
+                if let Some(score) = self.scores.remove(&cid) {
+                    removed.push((cid, score));
+                }
+            }
+        }
+        removed
     }
 
-    /// The snapshot file's contents, taken under the lock. Writing happens
-    /// outside it.
-    fn snapshot_bytes(&self) -> Option<(PathBuf, Vec<u8>)> {
-        let path = self.snapshot_path.clone()?;
-        let sha256 = self.size()?.weights().sha256;
-        let state = self.runtime.as_ref()?.snapshot().ok()?;
-        let replayed = serde_json::to_vec(&self.replayed).ok()?;
-        let mut bytes = Vec::with_capacity(80 + replayed.len() + state.len());
-        bytes.extend_from_slice(SNAPSHOT_MAGIC);
-        bytes.extend_from_slice(sha256.as_bytes());
-        bytes.extend_from_slice(&(replayed.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&replayed);
-        bytes.extend_from_slice(&state);
-        Some((path, bytes))
+    /// Evicts cached scores near the review threshold (or aged beyond
+    /// `FULL_REQUERY_AGE`) without stalling the study loop on thousands of
+    /// high-recall cards.
+    fn evict_frontier_scores(&mut self, max_target: f32) {
+        let frontier = (max_target + 0.04).min(0.999);
+        let now_gen = self.replayed.rows;
+        let mut evicted_notes: HashSet<i64> = HashSet::new();
+        self.scores.retain(|_, score| {
+            let keep = score.r > frontier && now_gen.saturating_sub(score.gen) < FULL_REQUERY_AGE;
+            if !keep {
+                evicted_notes.insert(score.note_id);
+            }
+            keep
+        });
+        for nid in evicted_notes {
+            if let Some(cards) = self.note_to_cards.get_mut(&nid) {
+                cards.retain(|cid| self.scores.contains_key(cid));
+                if cards.is_empty() {
+                    self.note_to_cards.remove(&nid);
+                }
+            }
+        }
     }
 
-    /// A snapshot is refused unless it was taken with the same weights.
+    /// Streams the snapshot file directly to a unique temp file beside `path`
+    /// with zero full-buffer RAM duplication.
+    fn write_snapshot_to_tmp(
+        path: &Path,
+        sha256: &str,
+        replayed: &Replayed,
+        runtime: &RwkvRuntime,
+    ) -> Option<PathBuf> {
+        let replayed_bytes = serde_json::to_vec(replayed).ok()?;
+        let tmp = unique_tmp_path(path);
+        let write_res = (|| -> std::io::Result<()> {
+            let file = std::fs::File::create(&tmp)?;
+            let mut w = BufWriter::with_capacity(256 * 1024, file);
+            w.write_all(SNAPSHOT_MAGIC)?;
+            w.write_all(sha256.as_bytes())?;
+            w.write_all(&(replayed_bytes.len() as u64).to_le_bytes())?;
+            w.write_all(&replayed_bytes)?;
+            runtime
+                .write_snapshot(&mut w)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            w.flush()
+        })();
+        match write_res {
+            Ok(()) => Some(tmp),
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp);
+                None
+            }
+        }
+    }
+
+    /// Streams a snapshot from disk; refuses corrupted headers, mismatched
+    /// weights, or overflowing metadata lengths.
     fn read_snapshot(path: &Path, loaded: &LoadedModel) -> Option<(Replayed, RwkvRuntime)> {
-        let bytes = std::fs::read(path).ok()?;
+        let file = std::fs::File::open(path).ok()?;
+        let file_len = file.metadata().ok()?.len();
         let sha256 = loaded.size.weights().sha256;
-        let header = SNAPSHOT_MAGIC.len() + sha256.len();
-        if bytes.len() < header + 8
-            || &bytes[..SNAPSHOT_MAGIC.len()] != SNAPSHOT_MAGIC
-            || &bytes[SNAPSHOT_MAGIC.len()..header] != sha256.as_bytes()
+        let header_len = SNAPSHOT_MAGIC.len() + sha256.len();
+        let body_offset = (header_len + 8) as u64;
+        if file_len < body_offset {
+            return None;
+        }
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let mut header = vec![0u8; header_len + 8];
+        reader.read_exact(&mut header).ok()?;
+        if &header[..SNAPSHOT_MAGIC.len()] != SNAPSHOT_MAGIC
+            || &header[SNAPSHOT_MAGIC.len()..header_len] != sha256.as_bytes()
         {
             return None;
         }
-        let len = u64::from_le_bytes(bytes[header..header + 8].try_into().ok()?) as usize;
-        let body = header + 8;
-        let replayed: Replayed = serde_json::from_slice(bytes.get(body..body + len)?).ok()?;
+        let meta_len = u64::from_le_bytes(header[header_len..header_len + 8].try_into().ok()?);
+        if meta_len > MAX_SNAPSHOT_META_BYTES {
+            return None;
+        }
+        let state_offset = body_offset.checked_add(meta_len)?;
+        if state_offset > file_len {
+            return None;
+        }
+        let mut meta_buf = vec![0u8; meta_len as usize];
+        reader.read_exact(&mut meta_buf).ok()?;
+        let replayed: Replayed = serde_json::from_slice(&meta_buf).ok()?;
+        let state_len = file_len - state_offset;
         let mut runtime = RwkvRuntime::new(&loaded.model, loaded.size.precision(), 0).ok()?;
-        runtime.restore(bytes.get(body + len..)?).ok()?;
+        runtime.read_snapshot(&mut reader, state_len).ok()?;
         Some((replayed, runtime))
     }
 
@@ -401,8 +581,19 @@ impl Engine {
     pub(crate) fn on_close(&mut self) {
         self.replay_generation += 1;
         if self.is_ready() {
-            if let Some((path, bytes)) = self.snapshot_bytes() {
-                replace_file(&path, &bytes);
+            if let (Some(path), Some(size), Some(runtime)) =
+                (&self.snapshot_path, self.size(), self.runtime.as_ref())
+            {
+                if let Some(tmp) = Self::write_snapshot_to_tmp(
+                    path,
+                    size.weights().sha256,
+                    &self.replayed,
+                    runtime,
+                ) {
+                    if std::fs::rename(&tmp, path).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
             }
         }
     }
@@ -412,7 +603,6 @@ impl Engine {
 /// from its header only. A snapshot of another model is replaced by the next
 /// full replay.
 fn snapshot_is_for(path: &Path, sha256: &str) -> bool {
-    use std::io::Read;
     let mut header = vec![0; SNAPSHOT_MAGIC.len() + sha256.len()];
     std::fs::File::open(path)
         .and_then(|mut file| file.read_exact(&mut header))
@@ -422,21 +612,26 @@ fn snapshot_is_for(path: &Path, sha256: &str) -> bool {
         })
 }
 
-/// Writes `bytes` to `path` through a temporary file, so a reader never sees
-/// half of it. Failures are ignored: the file only saves work.
-fn replace_file(path: &Path, bytes: &[u8]) {
+fn unique_tmp_path(path: &Path) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    let tmp = path.with_extension(format!("rwkv.{}.{nanos}.tmp", std::process::id()));
+    path.with_extension(format!("rwkv.{}.{nanos}.tmp", std::process::id()))
+}
+
+/// Writes `bytes` to `path` through a temporary file, so a reader never sees
+/// half of it. Failures are ignored: the file only saves work.
+fn replace_file(path: &Path, bytes: &[u8]) {
+    let tmp = unique_tmp_path(path);
     if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
 }
 
-/// Replays `input` into a fresh runtime off the collection thread, then
-/// installs it if no newer replay has started and the collection is open.
+/// Replays `input` into a fresh runtime off the collection thread, streams its
+/// snapshot off-lock, then atomically renames and installs under `shared` only
+/// if no newer replay or `on_close` superseded it.
 fn spawn_full_replay(
     shared: SharedEngine,
     model: LoadedModel,
@@ -445,30 +640,50 @@ fn spawn_full_replay(
 ) {
     std::thread::spawn(move || {
         let result = full_replay(&shared, &model, &input, generation);
-        let snapshot = {
-            let mut engine = shared.lock().unwrap();
-            if engine.replay_generation != generation {
-                return;
-            }
-            match result {
-                Ok((runtime, mut replayed)) => {
-                    replayed.signature = input.signature;
-                    engine.runtime = Some(runtime);
-                    engine.replayed = replayed;
-                    engine.scores.clear();
-                    engine.answers_since_requery = 0;
-                    engine.status = Status::Ready;
-                    engine.epoch += 1;
-                    engine.snapshot_bytes()
+        match result {
+            Ok((runtime, mut replayed)) => {
+                replayed.signature = input.signature;
+                let snapshot_path = {
+                    let engine = lock_or_recover(&shared);
+                    if engine.replay_generation != generation {
+                        return;
+                    }
+                    engine.snapshot_path.clone()
+                };
+                let tmp = snapshot_path.as_deref().and_then(|path| {
+                    Engine::write_snapshot_to_tmp(
+                        path,
+                        model.size.weights().sha256,
+                        &replayed,
+                        &runtime,
+                    )
+                });
+                let mut engine = lock_or_recover(&shared);
+                if engine.replay_generation != generation {
+                    if let Some(tmp) = tmp {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                    return;
                 }
-                Err(message) => {
-                    engine.fail(message);
-                    None
+                if let (Some(path), Some(tmp)) = (snapshot_path, tmp) {
+                    if std::fs::rename(&tmp, &path).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
                 }
+                engine.runtime = Some(runtime);
+                engine.replayed = replayed;
+                engine.clear_scores();
+                engine.answers_since_requery = 0;
+                engine.status = Status::Ready;
+                engine.epoch += 1;
             }
-        };
-        if let Some((path, bytes)) = snapshot {
-            replace_file(&path, &bytes);
+            Err(message) => {
+                let mut engine = lock_or_recover(&shared);
+                if engine.replay_generation != generation {
+                    return;
+                }
+                engine.fail(message);
+            }
         }
     });
 }
@@ -479,7 +694,7 @@ fn spawn_full_replay(
 fn spawn_restore(shared: SharedEngine, model: LoadedModel, path: PathBuf, generation: u64) {
     std::thread::spawn(move || {
         let restored = Engine::read_snapshot(&path, &model);
-        let mut engine = shared.lock().unwrap();
+        let mut engine = lock_or_recover(&shared);
         if engine.replay_generation != generation {
             return;
         }
@@ -487,7 +702,7 @@ fn spawn_restore(shared: SharedEngine, model: LoadedModel, path: PathBuf, genera
             Some((replayed, runtime)) => {
                 engine.runtime = Some(runtime);
                 engine.replayed = replayed;
-                engine.scores.clear();
+                engine.clear_scores();
                 engine.answers_since_requery = 0;
                 engine.status = Status::Ready;
             }
@@ -512,7 +727,7 @@ fn full_replay(
         RwkvRuntime::new(&loaded.model, loaded.size.precision(), 0).map_err(|e| e.to_string())?;
     let mut replayed = Replayed {
         mappings: input.mappings.clone(),
-        rollover_secs: input.timing.next_day_at.0.rem_euclid(86_400),
+        rollover_hour: input.rollover_hour,
         ..Default::default()
     };
     let mut inputs: Vec<ReviewInput> = Vec::with_capacity(REPLAY_CHUNK);
@@ -524,7 +739,7 @@ fn full_replay(
         if inputs.len() == REPLAY_CHUNK || index + 1 == rows.len() {
             runtime.replay(&inputs, false).map_err(|e| e.to_string())?;
             inputs.clear();
-            let mut engine = shared.lock().unwrap();
+            let mut engine = lock_or_recover(shared);
             if engine.replay_generation != generation {
                 return Err("superseded".into());
             }
@@ -588,7 +803,7 @@ impl Collection {
     /// so study uses upstream's rule until the app prepares the new one.
     pub fn rwkv_set_size(&mut self, size: ModelSize) -> Result<()> {
         self.set_config_json(SIZE_CONFIG_KEY, &size, false)?;
-        self.state.rwkv.lock().unwrap().forget_other_size(size);
+        lock_or_recover(&self.state.rwkv).forget_other_size(size);
         Ok(())
     }
 
@@ -596,7 +811,7 @@ impl Collection {
     /// size's model. An engine still holding another size is not prepared.
     pub fn rwkv_status(&self) -> (bool, ModelSize, Status) {
         let size = self.rwkv_size();
-        let engine = self.state.rwkv.lock().unwrap();
+        let engine = lock_or_recover(&self.state.rwkv);
         let status = if engine.size().is_some_and(|loaded| loaded != size) {
             Status::NotPrepared
         } else {
@@ -617,7 +832,7 @@ impl Collection {
         let shared = self.state.rwkv.clone();
         // An in-memory collection (tests) has no file to keep a snapshot beside.
         let snapshot_path = self.col_path.is_file().then(|| self.rwkv_snapshot_path());
-        let mut engine = shared.lock().unwrap();
+        let mut engine = lock_or_recover(&shared);
         engine.snapshot_path = snapshot_path.clone();
         engine.forget_other_size(chosen);
         if engine.is_ready()
@@ -640,6 +855,10 @@ impl Collection {
         self.rwkv_start_full_replay(&shared, &mut engine, &timing)
     }
 
+    fn rwkv_rollover_hour(&self) -> u8 {
+        self.rollover_for_current_scheduler().unwrap_or(4)
+    }
+
     fn rwkv_start_full_replay(
         &mut self,
         shared: &SharedEngine,
@@ -653,10 +872,12 @@ impl Collection {
             revlog: history::read_revlog(self, None)?,
             mappings: Mappings::load(self)?,
             timing: *timing,
+            rollover_hour: self.rwkv_rollover_hour(),
             signature: Signature::read(self)?,
         };
         engine.replay_generation += 1;
         engine.runtime = None;
+        engine.counts_cache = None;
         engine.status = Status::Preparing {
             done: 0,
             total: input.revlog.len() as u64,
@@ -676,7 +897,7 @@ impl Collection {
         if !engine.is_ready() {
             return Ok(CatchUp::NotReady);
         }
-        if timing.next_day_at.0.rem_euclid(86_400) != engine.replayed.rollover_secs {
+        if self.rwkv_rollover_hour() != engine.replayed.rollover_hour {
             self.rwkv_start_full_replay(shared, engine, timing)?;
             return Ok(CatchUp::NotReady);
         }
@@ -689,6 +910,7 @@ impl Collection {
             return Ok(CatchUp::NotReady);
         }
         engine.replayed.signature = signature;
+        engine.counts_cache = None;
         Ok(CatchUp::Ready)
     }
 
@@ -702,26 +924,28 @@ impl Collection {
     ) -> Result<bool> {
         let old = engine.replayed.signature;
 
-        // Presets: decks are few, so every catch-up compares them.
-        let deck_presets = Mappings::load_deck_presets(self)?;
-        engine.replayed.mappings.deck_presets = deck_presets;
-        let mappings = &engine.replayed.mappings;
-        if engine
-            .replayed
-            .cards
-            .values()
-            .any(|h| mappings.preset_for_deck(h.home_deck_id) != h.preset_id)
-        {
-            return Ok(false);
+        // Presets: compare whenever deck preset hash changed.
+        if signature.decks_hash != old.decks_hash {
+            let deck_presets = Mappings::load_deck_presets(self)?;
+            engine.replayed.mappings.deck_presets = deck_presets;
+            let mappings = &engine.replayed.mappings;
+            if engine
+                .replayed
+                .cards
+                .values()
+                .any(|h| mappings.preset_for_deck(h.home_deck_id) != h.preset_id)
+            {
+                return Ok(false);
+            }
         }
 
-        // Cards. A sync, a deletion or a count change compares every card;
-        // otherwise local changes are found by modification time.
-        // An undo writes a card back with its old modification time, so a
-        // lower maximum, or removed revlog rows, also compares every card.
+        // Cards. A sync, a deletion, a count/checksum change, or a lower
+        // modification time compares every card; otherwise local changes are
+        // found by modification time.
         if signature.last_sync != old.last_sync
             || signature.graves_count != old.graves_count
             || signature.cards_count != old.cards_count
+            || signature.cards_checksum != old.cards_checksum
             || signature.cards_max_mod < old.cards_max_mod
             || signature.revlog_count < old.revlog_count
             || signature.revlog_max_id < old.revlog_max_id
@@ -920,15 +1144,23 @@ impl Collection {
         &mut self,
         active_only: bool,
     ) -> Result<Option<Vec<RwkvDueCard>>> {
-        self.with_ready_rwkv(|col, engine, timing| col.rwkv_select(engine, timing, active_only))
+        self.with_ready_rwkv(|col, engine, timing| {
+            col.rwkv_select(engine, timing, active_only)
+                .map(|(due, _)| due)
+        })
     }
 
+    /// Returns `(due_cards, next_same_day_unlock_secs)`.
     fn rwkv_select(
         &mut self,
         engine: &mut Engine,
         timing: &SchedTimingToday,
         active_only: bool,
-    ) -> Result<Vec<RwkvDueCard>> {
+    ) -> Result<(Vec<RwkvDueCard>, Option<i64>)> {
+        let decks = self.storage.get_decks_map()?;
+        let configs = self.storage.get_deck_config_map()?;
+        let (retentions_hash, max_target) = retentions_hash_and_max(&decks, &configs);
+
         let candidates = self.rwkv_candidates(active_only)?;
         let daily_path = self.rwkv_daily_list_path();
         if !self.rwkv_daily_list() {
@@ -936,7 +1168,9 @@ impl Collection {
             if let Some(path) = daily_path.filter(|path| path.exists()) {
                 let _ = std::fs::remove_file(path);
             }
-            return self.rwkv_score(engine, timing, candidates, true);
+            return self.rwkv_score(
+                engine, timing, candidates, true, &decks, &configs, max_target,
+            );
         }
 
         let today = timing.days_elapsed as i64;
@@ -944,12 +1178,12 @@ impl Collection {
         if !engine
             .daily
             .as_ref()
-            .is_some_and(|list| list.is_for(today, size))
+            .is_some_and(|list| list.is_for(today, size, retentions_hash))
         {
             let kept = daily_path
                 .as_deref()
                 .and_then(DailyList::read)
-                .filter(|list| list.is_for(today, size));
+                .filter(|list| list.is_for(today, size, retentions_hash));
             let list = match kept {
                 Some(list) => list,
                 None => {
@@ -960,10 +1194,12 @@ impl Collection {
                     } else {
                         candidates.clone()
                     };
-                    let due = self.rwkv_score(engine, timing, every, false)?;
+                    let (due, _) = self
+                        .rwkv_score(engine, timing, every, false, &decks, &configs, max_target)?;
                     let list = DailyList {
                         day: today,
                         size,
+                        retentions_hash,
                         cards: due
                             .iter()
                             .map(|c| DailyCard {
@@ -987,7 +1223,7 @@ impl Collection {
         let mut by_id: HashMap<i64, DueCard> =
             candidates.into_iter().map(|c| (c.id.0, c)).collect();
         let list = engine.daily.as_ref().or_invalid("RWKV daily list")?;
-        Ok(list
+        let due = list
             .cards
             .iter()
             .filter_map(|entry| {
@@ -1002,7 +1238,8 @@ impl Collection {
                     retrievability: entry.r.unwrap_or(f32::NAN),
                 })
             })
-            .collect())
+            .collect();
+        Ok((due, None))
     }
 
     /// The review cards in their home deck, limited to the active decks of
@@ -1040,15 +1277,17 @@ impl Collection {
     /// The `candidates` the RWKV rule queues today, lowest predicted recall
     /// first. A card answered today comes back through the same-day guard
     /// with `same_day`, and not at all without it.
+    #[allow(clippy::too_many_arguments)]
     fn rwkv_score(
         &mut self,
         engine: &mut Engine,
         timing: &SchedTimingToday,
         candidates: Vec<DueCard>,
         same_day: bool,
-    ) -> Result<Vec<RwkvDueCard>> {
-        let decks = self.storage.get_decks_map()?;
-        let configs = self.storage.get_deck_config_map()?;
+        decks: &HashMap<DeckId, Deck>,
+        configs: &HashMap<DeckConfigId, DeckConfig>,
+        max_target: f32,
+    ) -> Result<(Vec<RwkvDueCard>, Option<i64>)> {
         let target_for = |deck_id: DeckId| -> f32 {
             decks
                 .get(&deck_id)
@@ -1060,17 +1299,23 @@ impl Collection {
         };
 
         if engine.answers_since_requery >= REQUERY_EVERY_ANSWERS {
-            engine.scores.clear();
+            engine.evict_frontier_scores(max_target);
             engine.answers_since_requery = 0;
         }
         let today = timing.days_elapsed as i64;
         let day_start_ms = day_start_ms(timing);
         let end_of_day_ms = timing.next_day_at.0 * 1000 - 1;
         let now_ms = timing.now.0 * 1000;
+        let min_day = engine
+            .runtime
+            .as_ref()
+            .and_then(RwkvRuntime::last_day_offset);
 
         let mut due = Vec::new();
         let mut end_of_day_queries: Vec<(DueCard, ReviewInput, CardHistory)> = Vec::new();
         let mut now_queries: Vec<(DueCard, ReviewInput)> = Vec::new();
+        let mut valid_before_secs: Option<i64> = None;
+
         for card in candidates {
             let Some(last) = engine.replayed.cards.get(&card.id.0).copied() else {
                 // No replayable history: the model cannot score it, so the
@@ -1090,9 +1335,21 @@ impl Collection {
                 let intervening = engine.replayed.rows.saturating_sub(last.last_index + 1);
                 let elapsed = (now_ms - last.last_review_id) / 1000;
                 if !same_day_guard_passes(intervening, elapsed) {
+                    if intervening >= MIN_INTERVENING_REVIEWS {
+                        let unlock_at = last.last_review_id / 1000 + MIN_ELAPSED_SECS;
+                        valid_before_secs = Some(match valid_before_secs {
+                            Some(prev) => prev.min(unlock_at),
+                            None => unlock_at,
+                        });
+                    }
                     continue;
                 }
-                now_queries.push((card, history::query_input(card.id.0, &last, today, now_ms)));
+                // Live same-day query depends on `now_ms`, so expire counts cache immediately.
+                valid_before_secs = Some(timing.now.0);
+                now_queries.push((
+                    card,
+                    history::query_input(card.id.0, &last, today, now_ms, min_day),
+                ));
             } else {
                 match engine.scores.get(&card.id.0) {
                     Some(score)
@@ -1107,28 +1364,34 @@ impl Collection {
                     }
                     _ => end_of_day_queries.push((
                         card,
-                        history::query_input(card.id.0, &last, today, end_of_day_ms),
+                        history::query_input(card.id.0, &last, today, end_of_day_ms, min_day),
                         last,
                     )),
                 }
             }
         }
 
-        let runtime = engine.runtime.as_mut().or_invalid("RWKV runtime missing")?;
+        let now_gen = engine.replayed.rows;
         if !end_of_day_queries.is_empty() {
             let inputs: Vec<_> = end_of_day_queries.iter().map(|q| q.1.clone()).collect();
-            let scores = runtime.query(&inputs).or_invalid("RWKV query")?;
+            let scores = engine
+                .runtime
+                .as_mut()
+                .or_invalid("RWKV runtime missing")?
+                .query(&inputs)
+                .or_invalid("RWKV query")?;
             for ((card, _, last), r) in end_of_day_queries.into_iter().zip(scores) {
                 if !r.is_finite() {
                     continue;
                 }
-                engine.scores.insert(
+                engine.insert_score(
                     card.id.0,
                     Score {
                         day: today,
                         last_review_id: last.last_review_id,
                         note_id: last.note_id,
                         r,
+                        gen: now_gen,
                     },
                 );
                 if r <= target_for(card.current_deck_id) {
@@ -1140,9 +1403,13 @@ impl Collection {
             }
         }
         if !now_queries.is_empty() {
-            let runtime = engine.runtime.as_mut().or_invalid("RWKV runtime missing")?;
             let inputs: Vec<_> = now_queries.iter().map(|q| q.1.clone()).collect();
-            let scores = runtime.query(&inputs).or_invalid("RWKV query")?;
+            let scores = engine
+                .runtime
+                .as_mut()
+                .or_invalid("RWKV runtime missing")?
+                .query(&inputs)
+                .or_invalid("RWKV query")?;
             for ((card, _), r) in now_queries.into_iter().zip(scores) {
                 if r.is_finite() && r <= target_for(card.current_deck_id) {
                     due.push(RwkvDueCard {
@@ -1163,18 +1430,49 @@ impl Collection {
             };
             key(a).total_cmp(&key(b)).then(a.card.id.cmp(&b.card.id))
         });
-        Ok(due)
+        Ok((due, valid_before_secs))
     }
 
     /// Review counts per home deck under the RWKV rule, for the deck list.
+    /// Cached against `(epoch, signature, today, daily_list, retentions_hash)`
+    /// and exact same-day unlock timestamp so repeated deck-tree reads are O(1).
     pub(crate) fn rwkv_review_counts_by_deck(&mut self) -> Result<Option<HashMap<DeckId, u32>>> {
-        Ok(self.rwkv_due_review_cards(false)?.map(|cards| {
+        self.with_ready_rwkv(|col, engine, timing| {
+            let decks = col.storage.get_decks_map()?;
+            let configs = col.storage.get_deck_config_map()?;
+            let (retentions_hash, _) = retentions_hash_and_max(&decks, &configs);
+            let key = CountsCacheKey {
+                epoch: engine.epoch,
+                signature: engine.replayed.signature,
+                today: timing.days_elapsed as i64,
+                daily_list: col.rwkv_daily_list(),
+                retentions_hash,
+            };
+            if let Some(cached) = &engine.counts_cache {
+                if cached.key == key
+                    && cached
+                        .valid_before_secs
+                        .is_none_or(|deadline| timing.now.0 < deadline)
+                {
+                    return Ok(cached.counts.clone());
+                }
+            }
+            let (cards, valid_before_secs) = col.rwkv_select(engine, timing, false)?;
             let mut counts = HashMap::new();
             for c in cards {
                 *counts.entry(c.card.current_deck_id).or_insert(0) += 1;
             }
-            counts
-        }))
+            if valid_before_secs.is_none_or(|deadline| timing.now.0 < deadline) {
+                engine.counts_cache = Some(CountsCache {
+                    key,
+                    valid_before_secs,
+                    counts: counts.clone(),
+                });
+            } else {
+                engine.counts_cache = None;
+            }
+            Ok(counts)
+        })
     }
 }
 
