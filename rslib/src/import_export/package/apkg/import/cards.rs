@@ -99,6 +99,9 @@ impl Context<'_> {
 impl CardContext<'_> {
     fn import_cards(&mut self, mut cards: Vec<Card>) -> Result<()> {
         for card in &mut cards {
+            // relies on the original note id, and existing cards must be compared using
+            // the template index in the target collection
+            self.remap_template_index(card);
             if self.map_to_imported_note(card) && !self.card_ordinal_already_exists(card) {
                 self.add_card(card)?;
             }
@@ -135,7 +138,6 @@ impl CardContext<'_> {
     fn add_card(&mut self, card: &mut Card) -> Result<()> {
         card.usn = self.usn;
         self.remap_deck_ids(card);
-        self.remap_template_index(card);
         card.shift_collection_relative_dates(self.collection_delta);
         let old_id = self.uniquify_card_id(card);
 

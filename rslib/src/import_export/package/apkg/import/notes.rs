@@ -362,31 +362,34 @@ impl<'n> NoteContext<'n> {
         for ((existing_ntid, incoming_ntid), note_ids) in
             notetype_conflicts(incoming_notes, existing_guids)
         {
-            let original_existing = self
+            let mut existing = self
                 .target_col
                 .storage
                 .get_notetype(existing_ntid)?
                 .or_not_found(existing_ntid)?;
-            let mut incoming = self
+            let original_incoming = self
                 .target_col
                 .storage
                 .get_notetype(incoming_ntid)?
                 .or_not_found(incoming_ntid)?;
+            let mut incoming = original_incoming.clone();
 
-            if original_existing.is_cloze() != incoming.is_cloze() {
+            if existing.is_cloze() != incoming.is_cloze() {
                 return Err(ImportError::NotetypeKindMergeConflict.into());
             }
 
-            let mut existing = original_existing.clone();
+            let original_existing = existing.clone();
             existing.merge(&incoming);
             incoming.merge(&existing);
+            incoming.update_fields_in_merged_templates(&existing, &original_existing)?;
             self.record_remapped_ords(&incoming);
 
             let old_notetype_name = existing.name.clone();
             let new_fields = existing.field_ords_vec();
             let new_templates = Some(existing.template_ords_vec());
-            incoming.copy_ords(&existing);
-            self.update_notetype(&mut incoming, original_existing, true)?;
+            // The ords must be incoming's own, as it may already be used by other notes.
+            // The conflicting notes are only changed to it below.
+            self.update_notetype(&mut incoming, original_incoming, true)?;
 
             self.target_col
                 .change_notetype_of_notes_inner(ChangeNotetypeInput {
@@ -604,6 +607,28 @@ impl Notetype {
                 .iter()
                 .zip(other.templates.iter())
                 .all(|(t1, t2)| t1.is_match(t2))
+    }
+
+    /// Templates merged from `other` still use its field names, which may
+    /// differ from the ones in self. Both notetypes must have been merged
+    /// with each other. `original_other` is `other` before that.
+    fn update_fields_in_merged_templates(
+        &mut self,
+        other: &Self,
+        original_other: &Self,
+    ) -> Result<()> {
+        self.ensure_names_unique();
+        let mut renamed = other.clone();
+        for (field, own_field) in renamed.fields.iter_mut().zip(&self.fields) {
+            field.name.clone_from(&own_field.name);
+        }
+        renamed.prepare_for_update(Some(original_other), true)?;
+        for (template, renamed_template) in self.templates.iter_mut().zip(renamed.templates) {
+            if template.ord.is_none() {
+                template.config = renamed_template.config;
+            }
+        }
+        Ok(())
     }
 
     fn copy_ords(&mut self, other: &Self) {
